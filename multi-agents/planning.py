@@ -180,6 +180,7 @@ class Activity(BaseModel):
     end: time
     kind: Literal["visit", "rest"] = "visit"
     evidence_id: str | None = None
+    poi_id: str | None = Field(default=None, min_length=1, max_length=100)
 
     @field_validator("start", "end")
     @classmethod
@@ -230,6 +231,50 @@ def _parse_payload(value):
         except (ValueError, TypeError):
             return None
     return value
+
+
+def amap_pois(value) -> list[dict]:
+    """Read the POI list from a structured Amap search or detail response."""
+    payload = _parse_payload(value)
+    if isinstance(payload, dict):
+        if payload.get("error") or str(payload.get("status", "1")) == "0":
+            return []
+        if "pois" in payload:
+            payload = payload["pois"]
+        elif "poi" in payload:
+            payload = [payload["poi"]]
+        elif "data" in payload:
+            return amap_pois(payload["data"])
+        elif "result" in payload:
+            return amap_pois(payload["result"])
+        else:
+            payload = [payload]
+    if not isinstance(payload, list):
+        return []
+    return [row for row in payload if isinstance(row, dict)
+            and isinstance(row.get("id"), str) and row["id"].strip()
+            and isinstance(row.get("name"), str) and row["name"].strip()]
+
+
+def poi_city_fields(row: dict) -> dict[str, str]:
+    fields = {key: row[key].strip() for key in ("cityname", "city", "citycode", "adcode")
+              if isinstance(row.get(key), str) and row[key].strip()}
+    # Some Amap response versions place the municipality in pname.
+    if not (fields.get("cityname") or fields.get("city")) and row.get("pname") in (
+        "北京市", "上海市", "天津市", "重庆市", "北京", "上海", "天津", "重庆",
+    ):
+        fields["cityname"] = row["pname"]
+    return fields
+
+
+def poi_matches_city(row: dict, city: str) -> bool:
+    fields = poi_city_fields(row)
+    city = city.strip().removesuffix("市")
+    if city.isascii() and city.isdigit():
+        return city in (fields.get("citycode"), fields.get("adcode"))
+    names = [fields[key].removesuffix("市") for key in ("cityname", "city")
+             if key in fields and not fields[key].isdigit()]
+    return bool(names) and all(name == city for name in names)
 
 
 def _rows(value) -> list[dict]:
@@ -301,6 +346,8 @@ def validate_schedule(request: TripRequest, draft: ItineraryDraft, records: list
     if [(day.date, day.city) for day in draft.days] != expected:
         errors.append("每日日期、城市或天数与已确认的城市停留安排不一致")
     sources = evidence_records(records)
+    points = {source_id: amap_pois(record.get("result")) for source_id, record in sources.items()
+              if record.get("tool") == "gaode_poi_search"}
     for day in draft.days:
         previous = None
         active = 0
@@ -313,14 +360,13 @@ def validate_schedule(request: TripRequest, draft: ItineraryDraft, records: list
             previous = end
             if activity.kind == "visit":
                 active += max(0, end - start)
-                record = sources.get(activity.evidence_id) or {}
-                if record.get("tool") not in ("rag_search", "gaode_poi_search") or activity.name not in str(record.get("result", "")):
-                    errors.append(f"{day.date} {activity.name}缺少成功攻略/地点查询的来源依据")
-                params = record.get("params", {})
-                if params.get("city") and params["city"] != day.city:
-                    errors.append(f"{activity.name}的地点来源不属于{day.city}")
-                if record.get("tool") == "rag_search" and day.city not in params.get("query", ""):
-                    errors.append(f"{activity.name}的攻略检索没有指定{day.city}")
+                matches = [row for row in points.get(activity.evidence_id, [])
+                           if row["id"] == activity.poi_id]
+                if not matches or not all(
+                    row["name"].strip() == activity.name.strip() and poi_matches_city(row, day.city)
+                    for row in matches
+                ):
+                    errors.append(f"{day.date} {activity.name}的高德 POI ID、名称或所属城市无法核验")
             elif activity.name not in ("休息", "午休", "用餐", "早餐", "午餐", "晚餐", "自由休息"):
                 errors.append("rest只允许休息和用餐，不能用于跳过景点来源校验")
         if active > request.max_daily_minutes:
@@ -442,9 +488,9 @@ def evaluate_plan(request: TripRequest, draft: ItineraryDraft, records: list[dic
     if not errors and any(not any(a.kind == "visit" for a in day.activities) for day in draft.days):
         report["status"] = "incomplete"
     report["sources"] = [
-        {"id": source_id, "label": ("攻略资料：" + record.get("params", {}).get("query", "") if record.get("tool") == "rag_search" else "地图地点查询：" + record.get("params", {}).get("city", ""))}
+        {"id": source_id, "label": "高德地点查询：" + record.get("params", {}).get("city", "")}
         for source_id, record in evidence_records(records).items()
-        if any(a.evidence_id == source_id and a.kind == "visit" for day in draft.days for a in day.activities)
+        if not errors and any(a.evidence_id == source_id and a.kind == "visit" for day in draft.days for a in day.activities)
     ]
     report["allocation_suggestion"] = suggest_allocation(request, report)
     return json.loads(json.dumps(report, ensure_ascii=False, default=str))

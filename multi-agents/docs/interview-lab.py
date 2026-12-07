@@ -49,23 +49,30 @@ def make_records(request):
     records.extend([
         {"tool": "rag_search", "params": {"query": "苏州 景点"},
          "success": True, "result": "教学假资料：拙政园、苏州博物馆。"},
+        {"tool": "gaode_poi_search", "params": {"city": "苏州"},
+         "success": True, "result": {"pois": [
+             {"id": "demo-garden", "name": "拙政园", "cityname": "苏州市"},
+             {"id": "demo-museum", "name": "苏州博物馆", "cityname": "苏州市"},
+         ]}},
         {"tool": "gaode_poi_search", "params": {"city": "杭州"},
-         "success": True, "result": "教学假资料：西湖。"},
+         "success": True, "result": {"pois": [
+             {"id": "demo-lake", "name": "西湖", "cityname": "杭州市"},
+         ]}},
     ])
     return records
 
 
 def make_draft(request):
     activities = [
-        ("拙政园", "09:00", "11:00", "tool:3"),
-        ("苏州博物馆", "10:00", "12:00", "tool:3"),
-        ("西湖", "10:00", "12:00", "tool:4"),
+        ("拙政园", "09:00", "11:00", "tool:4", "demo-garden"),
+        ("苏州博物馆", "10:00", "12:00", "tool:4", "demo-museum"),
+        ("西湖", "10:00", "12:00", "tool:5", "demo-lake"),
     ]
     return ItineraryDraft.model_validate({"days": [
         {"date": str(day), "city": city, "activities": [{
             "name": name, "start": start, "end": end,
-            "kind": "visit", "evidence_id": source,
-        }]} for (day, city), (name, start, end, source)
+            "kind": "visit", "evidence_id": source, "poi_id": poi_id,
+        }]} for (day, city), (name, start, end, source, poi_id)
         in zip(request.calendar(), activities)
     ]})
 
@@ -140,10 +147,13 @@ def main():
     poisoned_records[3]["result"] += " 西湖。"
     weak_city_draft = deepcopy(draft)
     weak_city_draft.days[0].activities[0].name = "西湖"
+    weak_city_draft.days[0].activities[0].poi_id = "demo-lake"
+    weak_city_draft.days[0].activities[0].evidence_id = "tool:3"
     report = evaluate_plan(request, weak_city_draft, poisoned_records)
-    assert report["schedule_valid"]
-    print("\n9. 边界实验：把错误景点名写进带‘苏州’查询参数的资料后，当前校验仍会通过。")
-    print("   这验证的是字符串与查询参数一致性，不能证明真实地理归属。")
+    assert not report["schedule_valid"]
+    weak_city_draft.days[0].activities[0].evidence_id = "tool:5"
+    assert not evaluate_plan(request, weak_city_draft, records)["schedule_valid"]
+    print("\n9. 攻略里出现西湖，或直接引用杭州的地图 POI，均不能通过苏州景点的核验。")
 
     from chat_history_manager import ChatHistoryManager
     from conversation_state import restore_conversation

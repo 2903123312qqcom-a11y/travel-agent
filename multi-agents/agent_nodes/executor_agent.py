@@ -7,6 +7,7 @@ Executor Agent - 双模式架构
 from typing import Dict, Any, List
 from datetime import datetime
 
+import asyncio
 import json
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
@@ -20,7 +21,7 @@ from config.prompts import REACT_THOUGHT_PROMPT
 from graph.state import GlobalState
 from tools.rag_tool import query_travel_knowledge
 from tools.tool_registry import get_tools_description_for_llm
-from planning import TripRequest, build_query_plan
+from planning import TripRequest, amap_pois, build_query_plan, poi_city_fields
 
 def get_tool_error(result):
     if isinstance(result, str):
@@ -459,11 +460,39 @@ async def execute_itinerary_queries(request: TripRequest, executor_context: Dict
             params.get("origin") or request.origin,
             params.get("date") or request.start_date.isoformat(),
         )
+        if step["tool"] == "gaode_poi_search":
+            observation = await enrich_itinerary_pois(manager, observation)
         record = make_tool_record(step["tool"], params, observation)
         records.append(record)
         if record["success"] and step["tool"] == "rag_search":
             rag.append(str(observation))
     return executor_context
+
+
+async def enrich_itinerary_pois(manager, observation):
+    """Look up a bounded number of POIs when text search omits city names."""
+    rows = amap_pois(observation)
+    if not rows:
+        return observation
+    missing = [row for row in rows if not (
+        poi_city_fields(row).keys() & {"cityname", "city"}
+    )]
+    details_by_id = {}
+    try:
+        async with asyncio.timeout(6):
+            for poi_id in list(dict.fromkeys(row["id"] for row in missing))[:4]:
+                result = await manager.call_tool("Gaode Server", "maps_search_detail", id=poi_id)
+                matches = [row for row in amap_pois(result) if row["id"] == poi_id]
+                if len(matches) == 1:
+                    detail = matches[0]
+                    details_by_id[poi_id] = poi_city_fields(detail)
+                    if isinstance(detail.get("address"), str) and detail["address"].strip():
+                        details_by_id[poi_id]["address"] = detail["address"].strip()
+    except TimeoutError:
+        # Keep already resolved POIs and let the planner display the rest as pending.
+        pass
+    return {"pois": [{**row, **details_by_id.get(row["id"], {})}
+                    if row in missing else row for row in rows]}
 
 
 async def plan_then_execute(state: GlobalState, planner_context: Dict, executor_context: Dict) -> Dict[str, Any]:
